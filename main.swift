@@ -87,7 +87,7 @@ final class CloseButton: NSButton {
         super.init(frame: frame)
         isBordered = false
         title = ""
-        toolTip = "Close (reopen by clicking the menu bar readout)"
+        toolTip = "Close (reopen from the menu bar readout)"
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
@@ -349,17 +349,212 @@ func roundedMask(radius: CGFloat) -> NSImage {
     return image
 }
 
+// MARK: - Per-process peaks
+
+let peakWindow: TimeInterval = 300    // how far back the peak lists look, in seconds
+let peakListLength = 5
+let minimumPeakUsage = 0.01           // ignore anything below 1%
+
+struct ProcessPeak {
+    let name: String
+    let usage: Double
+    let time: Date
+}
+
+/// Rolling per-process usage, kept long enough to answer "what caused that spike?".
+final class PeakHistory {
+    private var samples: [(time: Date, usage: [String: Double])] = []
+
+    func record(_ usage: [String: Double], at time: Date) {
+        samples.append((time, usage))
+        samples.removeAll { !(0...peakWindow).contains(time.timeIntervalSince($0.time)) }
+    }
+
+    /// The processes with the highest single sample in the window, highest first.
+    func topPeaks(now: Date) -> [ProcessPeak] {
+        var best: [String: ProcessPeak] = [:]
+        for sample in samples where (0...peakWindow).contains(now.timeIntervalSince(sample.time)) {
+            for (name, usage) in sample.usage where usage > (best[name]?.usage ?? 0) {
+                best[name] = ProcessPeak(name: name, usage: usage, time: sample.time)
+            }
+        }
+        let ranked = best.values.sorted { ($0.usage, $1.name) > ($1.usage, $0.name) }
+        return Array(ranked.prefix(peakListLength))
+    }
+}
+
+/// Per-process CPU and GPU usage, from the difference in cumulative time between calls.
+/// Processes with exactly the same executable name are added together.
+final class ProcessSampler {
+    private var lastTime: Date?
+    private var lastCPU: [pid_t: Double] = [:]
+    private var lastGPU: [UInt64: Double] = [:]  // by registry entry, as a process can have several
+    private let coreCount = Double(ProcessInfo.processInfo.activeProcessorCount)
+
+    /// Usage by process name as a fraction of the whole CPU or GPU, on the same scale as the
+    /// graphs. Nil on the first call, which only sets the baseline, or if ps failed.
+    func sample() -> (cpu: [String: Double], gpu: [String: Double], time: Date)? {
+        guard let processes = readProcesses() else { return nil }
+        let clients = readGPUClients()
+        let now = Date()
+        defer {
+            lastTime = now
+            lastCPU = processes.mapValues { $0.seconds }
+            lastGPU = clients.mapValues { $0.seconds }
+        }
+        guard let last = lastTime, now.timeIntervalSince(last) > 0 else { return nil }
+        let elapsed = now.timeIntervalSince(last)
+
+        var cpu: [String: Double] = [:]
+        for (pid, process) in processes {
+            let used = timeUsed(total: process.seconds, previous: lastCPU[pid],
+                                capacity: elapsed * coreCount)
+            cpu[process.name, default: 0] += used / elapsed / coreCount
+        }
+        var gpu: [String: Double] = [:]
+        for (id, client) in clients {
+            let used = timeUsed(total: client.seconds, previous: lastGPU[id], capacity: elapsed)
+            // The driver cuts names to 16 characters, so prefer the full one from ps.
+            let name = processes[client.pid]?.name ?? client.name
+            gpu[name, default: 0] += used / elapsed
+        }
+        return (significantUsage(cpu), significantUsage(gpu), now)
+    }
+
+    /// Time used since the previous reading. With no previous reading the process or client
+    /// is either new, so its whole total counts, or an old one that was briefly missing, which
+    /// shows as a total too big to fit in the interval and must not read as a false peak.
+    private func timeUsed(total: Double, previous: Double?, capacity: Double) -> Double {
+        guard let previous = previous else { return total <= capacity ? total : 0 }
+        return max(total - previous, 0)
+    }
+
+    private func significantUsage(_ usage: [String: Double]) -> [String: Double] {
+        usage.filter { $0.value >= minimumPeakUsage }.mapValues { min($0, 1) }
+    }
+
+    /// Name and total CPU time of every process. Uses ps because it can read system processes
+    /// that proc_pidinfo can't without root (ps is setuid), such as WindowServer.
+    private func readProcesses() -> [pid_t: (name: String, seconds: Double)]? {
+        let ps = Process()
+        let output = Pipe()
+        ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+        ps.arguments = ["-axo", "pid=,time=,comm="]
+        ps.standardOutput = output
+        ps.standardError = FileHandle.nullDevice
+        guard (try? ps.run()) != nil else { return nil }
+        // A hung ps would otherwise stop all sampling for good.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
+            if ps.isRunning { ps.terminate() }
+        }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        ps.waitUntilExit()
+        guard ps.terminationStatus == 0 else { return nil }
+
+        var result: [pid_t: (name: String, seconds: Double)] = [:]
+        for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
+            // "  600 4797:40.99 /path/to/name" (the path may contain spaces)
+            let fields = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+            guard fields.count == 3, let pid = pid_t(fields[0]) else { continue }
+            let seconds = fields[1].split(separator: ":").reduce(0.0) { $0 * 60 + (Double($1) ?? 0) }
+            let name = fields[2].split(separator: "/").last.map(String.init) ?? String(fields[2])
+            result[pid] = (name, seconds)
+        }
+        return result
+    }
+
+    /// GPU time of each user client the graphics driver keeps for a process, by registry entry.
+    private func readGPUClients() -> [UInt64: (pid: pid_t, name: String, seconds: Double)] {
+        var result: [UInt64: (pid: pid_t, name: String, seconds: Double)] = [:]
+        var accelerators: io_iterator_t = 0
+        let matching = IOServiceMatching("IOAccelerator")
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &accelerators) == KERN_SUCCESS else {
+            return result
+        }
+        defer { IOObjectRelease(accelerators) }
+
+        while true {
+            let accelerator = IOIteratorNext(accelerators)
+            if accelerator == 0 { break }
+            defer { IOObjectRelease(accelerator) }
+
+            var children: io_iterator_t = 0
+            guard IORegistryEntryGetChildIterator(accelerator, kIOServicePlane, &children) == KERN_SUCCESS else {
+                continue
+            }
+            defer { IOObjectRelease(children) }
+
+            while true {
+                let client = IOIteratorNext(children)
+                if client == 0 { break }
+                defer { IOObjectRelease(client) }
+
+                // Creator looks like "pid 600, WindowServer".
+                guard let creator = IORegistryEntryCreateCFProperty(
+                        client, "IOUserClientCreator" as CFString, kCFAllocatorDefault, 0)?
+                        .takeRetainedValue() as? String,
+                      let usage = IORegistryEntryCreateCFProperty(
+                        client, "AppUsage" as CFString, kCFAllocatorDefault, 0)?
+                        .takeRetainedValue() as? [[String: Any]] else { continue }
+                let parts = creator.dropFirst("pid ".count).split(separator: ",", maxSplits: 1)
+                var id: UInt64 = 0
+                guard parts.count == 2, let pid = pid_t(parts[0]),
+                      IORegistryEntryGetRegistryEntryID(client, &id) == KERN_SUCCESS else { continue }
+
+                let nanoseconds = usage.reduce(0.0) {
+                    $0 + (($1["accumulatedGPUTime"] as? NSNumber)?.doubleValue ?? 0)
+                }
+                result[id] = (pid, parts[1].trimmingCharacters(in: .whitespaces), nanoseconds / 1e9)
+            }
+        }
+        return result
+    }
+}
+
+/// Section title for a peak list in the menu.
+func peakHeaderItem(_ title: String) -> NSMenuItem {
+    let item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    item.attributedTitle = NSAttributedString(string: title, attributes: [
+        .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+        .foregroundColor: NSColor.secondaryLabelColor,
+    ])
+    item.isEnabled = false
+    return item
+}
+
+/// One row of a peak list: name, peak usage and how long ago it happened, in aligned columns.
+func peakAttributedTitle(_ peak: ProcessPeak, now: Date) -> NSAttributedString {
+    let maxNameLength = 30
+    let name = peak.name.count > maxNameLength ? peak.name.prefix(maxNameLength - 1) + "…" : peak.name
+    let age = Int(now.timeIntervalSince(peak.time))
+    let ageText = age < 60 ? "\(age)s ago" : "\(age / 60)m ago"
+
+    let paragraph = NSMutableParagraphStyle()
+    paragraph.tabStops = [
+        NSTextTab(textAlignment: .right, location: 262),
+        NSTextTab(textAlignment: .right, location: 322),
+    ]
+    return NSAttributedString(string: "\(name)\t\(percentString(peak.usage))\t\(ageText)", attributes: [
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular),
+        .foregroundColor: NSColor.labelColor,
+        .paragraphStyle: paragraph,
+    ])
+}
+
 // MARK: - App
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let cpuSampler = CPUSampler()
     private let meter = MeterView()
+    private let cpuPeaks = PeakHistory()
+    private let gpuPeaks = PeakHistory()
     private var panel: NSPanel!
     private var statusItem: NSStatusItem!
-    private var menu: NSMenu!
     private var timer: Timer?
+    private var processTimer: DispatchSourceTimer?
     private var toggleWidgetItem: NSMenuItem!
     private var onTopItem: NSMenuItem!
+    private var peakItems: [NSMenuItem] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildPanel()
@@ -370,6 +565,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                           selector: #selector(tick), userInfo: nil, repeats: true)
         RunLoop.main.add(timer, forMode: .common) // keeps updating while a menu is open
         self.timer = timer
+
+        startProcessSampling()
     }
 
     private func buildPanel() {
@@ -437,29 +634,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                 action: #selector(NSApplication.terminate(_:)),
                                 keyEquivalent: "q"))
 
+        menu.delegate = self
+
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
             button.imagePosition = .imageOnly
             button.image = menuBarImage(cpu: [], gpu: [])
-            button.toolTip = "Click to show or hide the widget, right-click for options"
-            button.target = self
-            button.action = #selector(statusItemClicked)
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.toolTip = "Click for recent CPU and GPU peaks by process"
         }
-        self.menu = menu
+        statusItem.menu = menu
         meter.menu = menu // right-click the widget for the same menu
     }
 
-    /// Left click shows or hides the widget; right-click (or control-click) opens the menu.
-    @objc private func statusItemClicked() {
-        let event = NSApp.currentEvent
-        if event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true {
-            statusItem.menu = menu // attached only long enough to pop it up
-            statusItem.button?.performClick(nil)
-            statusItem.menu = nil
-        } else {
-            setWidgetVisible(!panel.isVisible)
+    /// Fills in the peak lists each time the menu opens.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        peakItems.forEach(menu.removeItem)
+        peakItems = peakMenuItems(now: Date())
+        for (index, item) in peakItems.enumerated() {
+            menu.insertItem(item, at: index)
         }
+    }
+
+    private func peakMenuItems(now: Date) -> [NSMenuItem] {
+        let minutes = Int(peakWindow / 60)
+        var items: [NSMenuItem] = []
+        for (title, history) in [("CPU", cpuPeaks), ("GPU", gpuPeaks)] {
+            items.append(peakHeaderItem("Top \(title) peaks, last \(minutes) min"))
+            let peaks = history.topPeaks(now: now)
+            for peak in peaks {
+                let item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+                item.attributedTitle = peakAttributedTitle(peak, now: now)
+                item.isEnabled = false
+                items.append(item)
+            }
+            if peaks.isEmpty {
+                let item = NSMenuItem(title: "Nothing above \(percentString(minimumPeakUsage))",
+                                      action: nil, keyEquivalent: "")
+                item.isEnabled = false
+                items.append(item)
+            }
+            items.append(.separator())
+        }
+        return items
+    }
+
+    /// Samples processes off the main thread, because each sample waits for ps to finish.
+    private func startProcessSampling() {
+        let sampler = ProcessSampler()
+        let queue = DispatchQueue(label: "local.syswidget.processes", qos: .utility,
+                                  autoreleaseFrequency: .workItem)
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now(), repeating: refreshInterval, leeway: .milliseconds(100))
+        timer.setEventHandler { [weak self] in
+            guard let sample = sampler.sample() else { return }
+            DispatchQueue.main.async {
+                self?.cpuPeaks.record(sample.cpu, at: sample.time)
+                self?.gpuPeaks.record(sample.gpu, at: sample.time)
+            }
+        }
+        timer.resume()
+        processTimer = timer
     }
 
     @objc private func tick() {
