@@ -1,4 +1,4 @@
-// SysWidget — a small floating CPU / GPU usage widget for Apple Silicon Macs.
+// SysWidget — a small floating CPU / GPU / memory pressure widget for Apple Silicon Macs.
 // Build with build.sh (needs the Xcode command line tools). No sudo required.
 
 import Cocoa
@@ -7,8 +7,8 @@ import IOKit
 // MARK: - Settings
 
 let refreshInterval: TimeInterval = 1.0          // seconds between samples
-let widgetSize = NSSize(width: 200, height: 130)  // starting size; drag an edge to resize
-let minimumWidgetSize = NSSize(width: 140, height: 100)
+let widgetSize = NSSize(width: 200, height: 190)  // starting size; drag an edge to resize
+let minimumWidgetSize = NSSize(width: 140, height: 140)
 let cornerRadius: CGFloat = 14
 // Mostly opaque so the white text stays readable over light and dark windows alike.
 let panelTint = NSColor(srgbRed: 0.07, green: 0.17, blue: 0.38, alpha: 0.94)
@@ -76,6 +76,17 @@ func readGPUUsage() -> Double? {
     return best
 }
 
+// MARK: - Memory
+
+/// Memory pressure (0...1): the share of memory the kernel does not count as available,
+/// the complement of the "free percentage" that the memory_pressure tool prints.
+func readMemoryPressure() -> Double? {
+    var level: Int32 = 0
+    var size = MemoryLayout<Int32>.size
+    guard sysctlbyname("kern.memorystatus_level", &level, &size, nil, 0) == 0 else { return nil }
+    return min(max(1 - Double(level) / 100, 0), 1)
+}
+
 // MARK: - Drawing
 
 func percentString(_ value: Double) -> String {
@@ -127,6 +138,7 @@ final class MeterView: NSView {
     private var rows = [
         Row(title: "CPU", color: NSColor(srgbRed: 0.45, green: 0.95, blue: 0.45, alpha: 1)),
         Row(title: "GPU", color: .systemOrange),
+        Row(title: "RAM", color: NSColor(srgbRed: 0.10, green: 0.82, blue: 0.80, alpha: 1)),
     ]
 
     /// Shown in the top-left corner while the mouse is over the widget.
@@ -161,18 +173,16 @@ final class MeterView: NSView {
     /// Hiding the panel doesn't send mouseExited, so the owner resets it.
     func resetHover() { isHovering = false }
 
-    func push(cpu: Double, gpu: Double?) {
+    func push(cpu: Double, gpu: Double?, memory: Double?) {
         append(cpu, to: 0)
-        if let gpu = gpu {
-            rows[1].available = true
-            append(gpu, to: 1)
-        } else {
-            rows[1].available = false
-        }
+        append(gpu, to: 1)
+        append(memory, to: 2)
         needsDisplay = true
     }
 
-    private func append(_ value: Double, to index: Int) {
+    private func append(_ value: Double?, to index: Int) {
+        rows[index].available = value != nil
+        guard let value = value else { return }
         rows[index].history.append(value)
         let overflow = rows[index].history.count - Self.historyLength
         if overflow > 0 { rows[index].history.removeFirst(overflow) }
@@ -229,6 +239,7 @@ final class MeterView: NSView {
 
     var cpuHistory: [Double] { rows[0].history }
     var gpuHistory: [Double]? { rows[1].available ? rows[1].history : nil }
+    var memoryHistory: [Double]? { rows[2].available ? rows[2].history : nil }
 }
 
 /// Draws a usage history (0...1 samples, oldest first) as a filled line graph with the
@@ -277,7 +288,7 @@ func drawHistoryGraph(_ history: [Double], color: NSColor, trackColor: NSColor,
 
 // MARK: - Menu bar
 
-let menuBarGraphSize = NSSize(width: 32, height: 14)
+let menuBarGraphSize = NSSize(width: 26, height: 14)
 
 /// Dark green on a light menu bar, bright green on a dark one, for contrast in both.
 let menuBarCPUColor = NSColor(name: nil) { appearance in
@@ -286,24 +297,33 @@ let menuBarCPUColor = NSColor(name: nil) { appearance in
         : NSColor(srgbRed: 0.0, green: 0.50, blue: 0.12, alpha: 1)
 }
 
-/// The menu bar readout as one image: "CPU ⟋⟍ 23%  GPU ⟋⟍ 49%". Each percentage gets
+/// Teal, darker on a light menu bar for the same reason.
+let menuBarMemoryColor = NSColor(name: nil) { appearance in
+    appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        ? NSColor(srgbRed: 0.10, green: 0.82, blue: 0.80, alpha: 1)
+        : NSColor(srgbRed: 0.0, green: 0.45, blue: 0.48, alpha: 1)
+}
+
+/// The menu bar readout as one image: "CPU ⟋⟍ 23%  GPU ⟋⟍ 49%  RAM ⟋⟍ 61%". Each percentage gets
 /// a slot as wide as "100%", so the item never changes width. Colours are resolved when
 /// the image is drawn, so they follow the menu bar's light or dark appearance.
-func menuBarImage(cpu: [Double], gpu: [Double]?) -> NSImage {
+func menuBarImage(cpu: [Double], gpu: [Double]?, memory: [Double]?) -> NSImage {
     let labelFont = NSFont.systemFont(ofSize: 10, weight: .semibold)
     let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
     let gap: CGFloat = 4
-    let metricGap: CGFloat = 10
+    let metricGap: CGFloat = 8
     let valueSlot = ("100%" as NSString).size(withAttributes: [.font: valueFont]).width
-    let labelWidth = ["CPU", "GPU"]
+    let labelWidth = ["CPU", "GPU", "RAM"]
         .map { ($0 as NSString).size(withAttributes: [.font: labelFont]).width }.max()!
     let metricWidth = labelWidth + gap + menuBarGraphSize.width + gap + valueSlot
-    let size = NSSize(width: ceil(metricWidth * 2 + metricGap),
+    let size = NSSize(width: ceil(metricWidth * 3 + metricGap * 2),
                       height: NSStatusBar.system.thickness)
 
     let metrics: [(title: String, history: [Double], color: NSColor, value: String)] = [
         ("CPU", cpu, menuBarCPUColor,cpu.last.map(percentString) ?? "–"),
         ("GPU", gpu ?? [], .systemOrange, gpu.map { $0.last.map(percentString) ?? "–" } ?? "n/a"),
+        ("RAM", memory ?? [], menuBarMemoryColor,
+         memory.map { $0.last.map(percentString) ?? "–" } ?? "n/a"),
     ]
 
     return NSImage(size: size, flipped: true) { _ in
@@ -569,12 +589,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         startProcessSampling()
     }
 
+    /// Opening the app again brings the panel back, in case the menu bar item doesn't fit.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        setWidgetVisible(true)
+        return false
+    }
+
     private func buildPanel() {
         let frame = NSRect(origin: .zero, size: widgetSize)
         let panel = NSPanel(contentRect: frame,
                             styleMask: [.borderless, .nonactivatingPanel, .resizable],
                             backing: .buffered, defer: false)
-        panel.contentMinSize = minimumWidgetSize
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
         panel.isOpaque = false
@@ -611,8 +636,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                          y: visible.maxY - widgetSize.height - 20))
         }
         _ = panel.setFrameAutosaveName("SysWidget")
+        fitSavedSize(panel)
+        panel.contentMinSize = minimumWidgetSize // after restoring, so an old size isn't clamped first
         panel.orderFrontRegardless()
         self.panel = panel
+    }
+
+    /// A size saved when there were only two graphs is too short for three, so grow it
+    /// once. Any saved size below the minimum is raised too. The top edge stays put unless
+    /// that would push the panel off the screen.
+    private func fitSavedSize(_ panel: NSPanel) {
+        let key = "rowCount"
+        let defaults = UserDefaults.standard
+        let saved = panel.frame
+        var frame = saved
+        // A fresh install already has the three-row default size.
+        if defaults.integer(forKey: key) != 3 && frame.height != widgetSize.height {
+            frame.size.height *= 1.5
+        }
+        defaults.set(3, forKey: key)
+        frame.size.height = max(frame.height, minimumWidgetSize.height)
+        guard frame.height != saved.height else { return }
+
+        frame.origin.y = saved.maxY - frame.height
+        if let visible = (panel.screen ?? NSScreen.main)?.visibleFrame {
+            frame.size.height = min(frame.height, visible.height)
+            frame.origin.y = max(min(frame.origin.y, visible.maxY - frame.height), visible.minY)
+        }
+        panel.setFrame(frame, display: true)
     }
 
     private func buildMenu() {
@@ -639,7 +690,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
             button.imagePosition = .imageOnly
-            button.image = menuBarImage(cpu: [], gpu: [])
+            button.image = menuBarImage(cpu: [], gpu: [], memory: [])
             button.toolTip = "Click for recent CPU and GPU peaks by process"
         }
         statusItem.menu = menu
@@ -699,8 +750,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func tick() {
         let cpu = cpuSampler.sample()
         let gpu = readGPUUsage()
-        meter.push(cpu: cpu, gpu: gpu)
-        statusItem.button?.image = menuBarImage(cpu: meter.cpuHistory, gpu: meter.gpuHistory)
+        meter.push(cpu: cpu, gpu: gpu, memory: readMemoryPressure())
+        statusItem.button?.image = menuBarImage(cpu: meter.cpuHistory, gpu: meter.gpuHistory,
+                                                memory: meter.memoryHistory)
     }
 
     @objc private func toggleWidget() {
