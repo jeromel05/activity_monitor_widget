@@ -22,3 +22,7 @@ open SysWidget.app
 To start it at login, move `SysWidget.app` to `/Applications` and add it under System Settings → General → Login Items.
 
 Refresh rate, panel size and colours are constants at the top of `main.swift`.
+
+## License
+
+[MIT](LICENSE)
