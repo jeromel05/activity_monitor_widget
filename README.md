@@ -2,6 +2,12 @@
 
 A tiny native macOS widget for Apple Silicon Macs that continuously shows CPU usage, GPU usage and memory pressure.
 
+<p align="center">
+  <img src="docs/widget.png" width="640" alt="The floating panel with CPU, GPU and memory graphs, and the same three readings in the menu bar above it">
+  <br>
+  <em>The menu bar readout and the floating panel, shown with sample data.</em>
+</p>
+
 - **Floating panel** with live CPU (green), GPU (orange) and memory pressure (teal) graphs of the last 60 seconds. Always on top, on every desktop. Drag to move, drag an edge to resize; position and size are remembered. Hover and click the red ✕ to close it; opening the app again brings it back.
 - **Menu bar readout** with mini graphs and percentages. Click it to see the recent peaks, show or hide the panel, toggle Keep on Top, or quit.
 - **Recent peaks:** the top 5 processes by peak CPU and by peak GPU over the last 5 minutes, with how long ago each peak happened, so a spike can still be traced after it's gone. Processes with the same name are added together.
